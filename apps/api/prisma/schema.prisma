@@ -1,0 +1,471 @@
+// BLUTASK tenant-aware schema (Phase 03.2 remediation).
+// JavaScript-only project: this file is data only; the generated client is produced by `prisma generate`.
+// Tenant isolation: every tenant-bound child carries orgId and references its parent through a
+// composite (orgId, parentId) foreign key, so a child cannot point at a parent in another organization.
+// Optional member references (assignee/actor/team link) remain single-column foreign keys and are
+// additionally verified by the organization-scoped data-access layer (lib/tenant.js).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrgRole {
+  ADMIN
+  MANAGER
+  MEMBER
+}
+
+enum MembershipStatus {
+  INVITED
+  ACTIVE
+  INACTIVE
+}
+
+enum OrganizationStatus {
+  PROVISIONING
+  ACTIVE
+  SUSPENDED
+}
+
+enum ProjectAccess {
+  CONTRIBUTOR
+  VIEWER
+}
+
+enum ProjectStatus {
+  PLANNED
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  IN_REVIEW
+  BLOCKED
+  DONE
+  CANCELLED
+}
+
+enum TaskPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum InvitationPurpose {
+  ADMIN_BOOTSTRAP
+  EMPLOYEE_INVITE
+}
+
+model Organization {
+  id        String             @id @default(cuid()) @map("id")
+  slug      String             @unique @map("slug") @db.VarChar(100)
+  name      String             @map("name") @db.VarChar(160)
+  timezone  String             @default("UTC") @map("timezone") @db.VarChar(64)
+  status    OrganizationStatus @default(PROVISIONING) @map("status")
+  createdAt DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  members      OrganizationMember[]
+  projects     Project[]
+  auditEvents  AuditEvent[]
+
+  @@map("organizations")
+}
+
+model User {
+  id                String    @id @default(cuid()) @map("id")
+  email             String    @unique @map("email") @db.VarChar(320)
+  // D03 recovery/MFA remains deferred. Password material is introduced in Phase 04.
+  passwordHash      String?   @map("password_hash") @db.VarChar(255)
+  credentialVersion Int       @default(0) @map("credential_version")
+  emailVerifiedAt   DateTime? @map("email_verified_at") @db.Timestamptz(6)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  memberships OrganizationMember[]
+
+  @@map("users")
+}
+
+model OrganizationMember {
+  id             String           @id @default(cuid()) @map("id")
+  orgId          String           @map("org_id")
+  userId         String           @map("user_id")
+  role           OrgRole          @default(MEMBER) @map("role")
+  status         MembershipStatus @default(INVITED) @map("status")
+  displayName    String           @map("display_name") @db.VarChar(160)
+  jobTitle       String?          @map("job_title") @db.VarChar(160)
+  version        Int              @default(1) @map("version")
+  invitedAt      DateTime?        @map("invited_at") @db.Timestamptz(6)
+  activatedAt    DateTime?        @map("activated_at") @db.Timestamptz(6)
+  deactivatedAt  DateTime?        @map("deactivated_at") @db.Timestamptz(6)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Restrict)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  invitations        Invitation[]
+  leadingTeams       Team[]                @relation("TeamLead")
+  owningProjects     Project[]             @relation("ProjectOwner")
+  stewardingProjects Project[]             @relation("ProjectSteward")
+  teamMemberships    TeamMember[]
+  projectMemberships ProjectMember[]
+  createdTasks       Task[]                @relation("TaskCreator")
+  assignedTasks      Task[]                @relation("TaskAssignee")
+  assignedSubtasks   Subtask[]             @relation("SubtaskAssignee")
+  statusChanges      TaskStatusHistory[]   @relation("StatusActor")
+  comments           Comment[]
+  mentions           CommentMention[]
+  notifications      Notification[]
+  auditEvents        AuditEvent[]
+
+  @@unique([orgId, userId])
+  @@unique([orgId, id])
+  @@index([orgId, status, role])
+  @@index([userId])
+  @@map("organization_members")
+}
+
+model Invitation {
+  id         String            @id @default(cuid()) @map("id")
+  orgId      String            @map("org_id")
+  memberId   String            @map("member_id")
+  purpose    InvitationPurpose @map("purpose")
+  tokenHash  String            @unique @map("token_hash") @db.VarChar(128)
+  expiresAt  DateTime          @map("expires_at") @db.Timestamptz(6)
+  consumedAt DateTime?         @map("consumed_at") @db.Timestamptz(6)
+  revokedAt  DateTime?         @map("revoked_at") @db.Timestamptz(6)
+  createdAt  DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  member OrganizationMember @relation(fields: [orgId, memberId], references: [orgId, id], onDelete: Restrict)
+
+  @@index([memberId, purpose])
+  @@index([expiresAt])
+  @@map("invitations")
+}
+
+model Team {
+  id          String    @id @default(cuid()) @map("id")
+  orgId       String    @map("org_id")
+  name        String    @map("name") @db.VarChar(160)
+  description String?   @map("description") @db.Text
+  leadId      String    @map("lead_id")
+  version     Int       @default(1) @map("version")
+  archivedAt  DateTime? @map("archived_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  lead OrganizationMember @relation("TeamLead", fields: [orgId, leadId], references: [orgId, id], onDelete: Restrict)
+  members      TeamMember[]
+  projects     Project[]
+
+  @@unique([orgId, name])
+  @@unique([orgId, id])
+  @@index([orgId, archivedAt])
+  @@index([leadId])
+  @@map("teams")
+}
+
+model TeamMember {
+  id        String    @id @default(cuid()) @map("id")
+  orgId     String    @map("org_id")
+  teamId    String    @map("team_id")
+  memberId  String    @map("member_id")
+  addedById String?   @map("added_by_id")
+  addedAt   DateTime  @default(now()) @map("added_at") @db.Timestamptz(6)
+  removedAt DateTime? @map("removed_at") @db.Timestamptz(6)
+
+  team   Team               @relation(fields: [orgId, teamId], references: [orgId, id], onDelete: Restrict)
+  member OrganizationMember @relation(fields: [memberId], references: [id], onDelete: Restrict)
+
+  @@unique([teamId, memberId])
+  @@index([memberId, removedAt])
+  @@index([orgId, teamId])
+  @@map("team_members")
+}
+
+model Project {
+  id          String        @id @default(cuid()) @map("id")
+  orgId       String        @map("org_id")
+  teamId      String?       @map("team_id")
+  ownerId     String        @map("owner_id")
+  stewardId   String        @map("steward_id")
+  name        String        @map("name") @db.VarChar(160)
+  description String?       @map("description") @db.Text
+  status      ProjectStatus @default(PLANNED) @map("status")
+  startDate   DateTime?     @map("start_date") @db.Date
+  dueDate     DateTime?     @map("due_date") @db.Date
+  version     Int           @default(1) @map("version")
+  archivedAt  DateTime?     @map("archived_at") @db.Timestamptz(6)
+  completedAt DateTime?     @map("completed_at") @db.Timestamptz(6)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization Organization       @relation(fields: [orgId], references: [id], onDelete: Restrict)
+  team         Team?              @relation(fields: [teamId], references: [id], onDelete: SetNull)
+  owner        OrganizationMember @relation("ProjectOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  steward      OrganizationMember @relation("ProjectSteward", fields: [stewardId], references: [id], onDelete: Restrict)
+
+  members    ProjectMember[]
+  labels     Label[]
+  milestones ProjectMilestone[]
+  tasks      Task[]
+
+  @@unique([orgId, id])
+  @@index([orgId, status, archivedAt])
+  @@index([orgId, teamId])
+  @@index([ownerId])
+  @@index([stewardId])
+  @@map("projects")
+}
+
+model ProjectMember {
+  id             String        @id @default(cuid()) @map("id")
+  orgId          String        @map("org_id")
+  projectId      String        @map("project_id")
+  memberId       String        @map("member_id")
+  access         ProjectAccess @default(CONTRIBUTOR) @map("access")
+  // D06: MEMBER task creation is disabled by default; only ADMIN/steward may enable it.
+  canCreateTasks Boolean       @default(false) @map("can_create_tasks")
+  addedById      String?       @map("added_by_id")
+  addedAt        DateTime      @default(now()) @map("added_at") @db.Timestamptz(6)
+  removedAt      DateTime?     @map("removed_at") @db.Timestamptz(6)
+
+  project Project            @relation(fields: [orgId, projectId], references: [orgId, id], onDelete: Restrict)
+  member  OrganizationMember @relation(fields: [memberId], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, memberId])
+  @@index([memberId, removedAt])
+  @@index([orgId, projectId, access])
+  @@map("project_members")
+}
+
+model Label {
+  id        String    @id @default(cuid()) @map("id")
+  orgId     String    @map("org_id")
+  projectId String    @map("project_id")
+  name      String    @map("name") @db.VarChar(80)
+  retiredAt DateTime? @map("retired_at") @db.Timestamptz(6)
+  version   Int       @default(1) @map("version")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  project Project     @relation(fields: [orgId, projectId], references: [orgId, id], onDelete: Restrict)
+  tasks   TaskLabel[]
+
+  @@unique([projectId, name])
+  @@map("labels")
+}
+
+model ProjectMilestone {
+  id        String    @id @default(cuid()) @map("id")
+  orgId     String    @map("org_id")
+  projectId String    @map("project_id")
+  title     String    @map("title") @db.VarChar(160)
+  date      DateTime  @map("date") @db.Date
+  retiredAt DateTime? @map("retired_at") @db.Timestamptz(6)
+  version   Int       @default(1) @map("version")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  project Project @relation(fields: [orgId, projectId], references: [orgId, id], onDelete: Restrict)
+
+  @@index([projectId, date])
+  @@map("project_milestones")
+}
+
+model Task {
+  id          String       @id @default(cuid()) @map("id")
+  orgId       String       @map("org_id")
+  projectId   String       @map("project_id")
+  creatorId   String       @map("creator_id")
+  // A null assignee is the explicit unassigned queue; lifecycle status is unchanged.
+  assigneeId  String?      @map("assignee_id")
+  title       String       @map("title") @db.VarChar(160)
+  description String?      @map("description") @db.Text
+  priority    TaskPriority @default(NORMAL) @map("priority")
+  status      TaskStatus   @default(TODO) @map("status")
+  startDate   DateTime?    @map("start_date") @db.Date
+  dueDate     DateTime?    @map("due_date") @db.Date
+  version     Int          @default(1) @map("version")
+  completedAt DateTime?    @map("completed_at") @db.Timestamptz(6)
+  cancelledAt DateTime?    @map("cancelled_at") @db.Timestamptz(6)
+  archivedAt  DateTime?    @map("archived_at") @db.Timestamptz(6)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  project  Project             @relation(fields: [orgId, projectId], references: [orgId, id], onDelete: Restrict)
+  creator  OrganizationMember  @relation("TaskCreator", fields: [creatorId], references: [id], onDelete: Restrict)
+  assignee OrganizationMember? @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+
+  statusHistory  TaskStatusHistory[]
+  subtasks       Subtask[]
+  checklistItems ChecklistItem[]
+  comments       Comment[]
+  labels         TaskLabel[]
+
+  @@unique([orgId, id])
+  @@index([orgId, projectId, status, dueDate, id])
+  @@index([orgId, assigneeId, status, dueDate, id])
+  @@index([orgId, projectId, archivedAt])
+  @@index([orgId, status])
+  @@map("tasks")
+}
+
+model TaskLabel {
+  orgId   String @map("org_id")
+  taskId  String @map("task_id")
+  labelId String @map("label_id")
+
+  task  Task  @relation(fields: [orgId, taskId], references: [orgId, id], onDelete: Cascade)
+  label Label @relation(fields: [labelId], references: [id], onDelete: Cascade)
+
+  @@id([taskId, labelId])
+  @@index([labelId])
+  @@map("task_labels")
+}
+
+model TaskStatusHistory {
+  id         String      @id @default(cuid()) @map("id")
+  orgId      String      @map("org_id")
+  taskId     String      @map("task_id")
+  fromStatus TaskStatus? @map("from_status")
+  toStatus   TaskStatus  @map("to_status")
+  actorId    String?     @map("actor_id")
+  reason     String?     @map("reason") @db.VarChar(500)
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  task  Task                @relation(fields: [orgId, taskId], references: [orgId, id], onDelete: Restrict)
+  actor OrganizationMember? @relation("StatusActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([taskId, createdAt])
+  @@index([orgId, createdAt])
+  @@map("task_status_history")
+}
+
+model Subtask {
+  id          String     @id @default(cuid()) @map("id")
+  orgId       String     @map("org_id")
+  taskId      String     @map("task_id")
+  assigneeId  String?    @map("assignee_id")
+  title       String     @map("title") @db.VarChar(160)
+  status      TaskStatus @default(TODO) @map("status")
+  required    Boolean    @default(false) @map("required")
+  position    Int        @map("position")
+  version     Int        @default(1) @map("version")
+  completedAt DateTime?  @map("completed_at") @db.Timestamptz(6)
+  archivedAt  DateTime?  @map("archived_at") @db.Timestamptz(6)
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  task     Task                @relation(fields: [orgId, taskId], references: [orgId, id], onDelete: Restrict)
+  assignee OrganizationMember? @relation("SubtaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+
+  @@index([taskId, position, id])
+  @@index([orgId, assigneeId])
+  @@map("subtasks")
+}
+
+model ChecklistItem {
+  id        String    @id @default(cuid()) @map("id")
+  orgId     String    @map("org_id")
+  taskId    String    @map("task_id")
+  text      String    @map("text") @db.VarChar(500)
+  required  Boolean   @default(false) @map("required")
+  completed Boolean   @default(false) @map("completed")
+  position  Int       @map("position")
+  version   Int       @default(1) @map("version")
+  retiredAt DateTime? @map("retired_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  task Task @relation(fields: [orgId, taskId], references: [orgId, id], onDelete: Restrict)
+
+  @@index([taskId, position, id])
+  @@map("checklist_items")
+}
+
+model Comment {
+  id           String    @id @default(cuid()) @map("id")
+  orgId        String    @map("org_id")
+  taskId       String    @map("task_id")
+  authorId     String    @map("author_id")
+  text         String    @map("text") @db.Text
+  version      Int       @default(1) @map("version")
+  editedAt     DateTime? @map("edited_at") @db.Timestamptz(6)
+  tombstonedAt DateTime? @map("tombstoned_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  task     Task               @relation(fields: [orgId, taskId], references: [orgId, id], onDelete: Restrict)
+  author   OrganizationMember @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  mentions CommentMention[]
+
+  @@unique([orgId, id])
+  @@index([taskId, createdAt, id])
+  @@index([orgId, authorId])
+  @@map("comments")
+}
+
+model CommentMention {
+  id        String   @id @default(cuid()) @map("id")
+  orgId     String   @map("org_id")
+  commentId String   @map("comment_id")
+  memberId  String   @map("member_id")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  comment Comment            @relation(fields: [orgId, commentId], references: [orgId, id], onDelete: Cascade)
+  member  OrganizationMember @relation(fields: [memberId], references: [id], onDelete: Restrict)
+
+  @@unique([commentId, memberId])
+  @@index([orgId, memberId])
+  @@map("comment_mentions")
+}
+
+model Notification {
+  id              String    @id @default(cuid()) @map("id")
+  orgId           String    @map("org_id")
+  recipientId     String    @map("recipient_id")
+  category        String    @map("category") @db.VarChar(40)
+  summary         String    @map("summary") @db.VarChar(200)
+  destinationType String?   @map("destination_type") @db.VarChar(32)
+  destinationId   String?   @map("destination_id")
+  // Idempotency: a nullable unique key lets Postgres allow multiple nulls.
+  eventKey        String?   @map("event_key") @db.VarChar(120)
+  readAt          DateTime? @map("read_at") @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  recipient OrganizationMember @relation(fields: [orgId, recipientId], references: [orgId, id], onDelete: Restrict)
+
+  @@unique([orgId, recipientId, eventKey])
+  @@index([orgId, recipientId, readAt, createdAt, id])
+  @@map("notifications")
+}
+
+model AuditEvent {
+  id          String   @id @default(cuid()) @map("id")
+  orgId       String   @map("org_id")
+  type        String   @map("type") @db.VarChar(64)
+  actorId     String?  @map("actor_id")
+  subjectType String?  @map("subject_type") @db.VarChar(64)
+  subjectId   String?  @map("subject_id")
+  requestId   String?  @map("request_id") @db.VarChar(64)
+  // Redacted metadata only: no credential material or raw bodies.
+  metadata    Json?    @map("metadata")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization       @relation(fields: [orgId], references: [id], onDelete: Restrict)
+  actor        OrganizationMember? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([orgId, createdAt])
+  @@index([orgId, type, createdAt])
+  @@map("audit_events")
+}
